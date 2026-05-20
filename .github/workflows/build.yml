@@ -1,0 +1,64 @@
+name: Build patched angelfish
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:latest
+      options: --platform linux/${{ matrix.arch == 'aarch64' && 'arm64' || 'amd64' }}
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          pacman -Syu --noconfirm
+          pacman -S --noconfirm \
+            base-devel cmake ninja git \
+            qt6-base qt6-declarative qt6-tools qt6-svg qt6-webengine \
+            qt6-5compat qt6-positioning qt6-webchannel \
+            kconfig kcoreaddons kcrash kdbusaddons ki18n \
+            kirigami kirigami-addons knotifications kwindowsystem \
+            purpose qqc2-desktop-style \
+            futuresql qcoro extra-cmake-modules
+
+      - name: Clone angelfish source
+        run: |
+          git clone --depth 1 https://invent.kde.org/plasma-mobile/angelfish.git /tmp/angelfish
+
+      - name: Apply userscript patch
+        run: |
+          cd /tmp/angelfish
+          git apply $GITHUB_WORKSPACE/angelfish-userscript.patch
+
+      - name: Build
+        run: |
+          cmake -S /tmp/angelfish -B /tmp/angelfish-build \
+            -DCMAKE_INSTALL_PREFIX=/usr \
+            -DBUILD_TESTING=OFF \
+            -G Ninja
+          ninja -C /tmp/angelfish-build -j$(nproc)
+
+      - name: Package binary
+        run: |
+          mkdir -p /tmp/artifact
+          cp /tmp/angelfish-build/bin/angelfish /tmp/artifact/angelfish 2>/dev/null || true
+          cp /tmp/angelfish-build/src/angelfish /tmp/artifact/angelfish 2>/dev/null || true
+          # Copy QML and resources from build tree
+          mkdir -p /tmp/artifact/share/angelfish
+          cp -r /tmp/angelfish-build/lib/org.kde.angelfish.core /tmp/artifact/share/angelfish/ 2>/dev/null || true
+          cp -r /tmp/angelfish-build/src/org.kde.angelfish /tmp/artifact/share/angelfish/ 2>/dev/null || true
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: angelfish-patched-${{ matrix.arch }}
+          path: /tmp/artifact/

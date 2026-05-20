@@ -1,0 +1,161 @@
+diff --git a/lib/angelfishwebprofile.cpp b/lib/angelfishwebprofile.cpp
+index 87eef6b..60a8d73 100644
+--- a/lib/angelfishwebprofile.cpp
++++ b/lib/angelfishwebprofile.cpp
+@@ -5,10 +5,21 @@
+ #include "angelfishwebprofile.h"
+ 
+ #include <KLocalizedString>
++#include <QDebug>
++#include <QDir>
++#include <QFile>
++#include <QFileInfo>
+ #include <QGuiApplication>
++#include <QJsonArray>
++#include <QJsonDocument>
+ #include <QQuickItem>
+ #include <QQuickWindow>
++#include <QRegularExpression>
++#include <QStandardPaths>
++#include <QTextStream>
+ #include <QWebEngineNotification>
++#include <QWebEngineScript>
++#include <QWebEngineScriptCollection>
+ 
+ #include <KNotification>
+ 
+@@ -20,12 +31,66 @@ class QQuickWebEngineDownloadRequest : public DownloadItem
+ {
+ };
+ 
++static QString readFileContents(const QString &path)
++{
++    QFile file(path);
++    if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
++        return {};
++    QTextStream in(&file);
++    QString content = in.readAll();
++    file.close();
++    return content;
++}
++
++static QStringList parseMatches(const QString &source)
++{
++    QStringList patterns;
++    for (const QString &line : source.split(u'\n')) {
++        const QString t = line.trimmed();
++        if (t.startsWith(QStringLiteral("// @match")))
++            patterns.append(t.mid(9).trimmed());
++        else if (t.startsWith(QStringLiteral("// @include")))
++            patterns.append(t.mid(11).trimmed());
++    }
++    if (patterns.isEmpty())
++        patterns.append(QStringLiteral("*://*/*"));
++    return patterns;
++}
++
++static QString guardJs(const QStringList &matches)
++{
++    QJsonArray arr;
++    for (const QString &m : matches)
++        arr.append(m);
++    QString json = QString::fromUtf8(
++        QJsonDocument(arr).toJson(QJsonDocument::Compact));
++
++    QString js;
++    js += u"(function(){var _cm=" + json + u";var _u=location.href;var _ok=false;";
++    js += u"for(var i=0;i<_cm.length;i++){var r=_cm[i];";
++    js += u"r='^'+r.replace(/[.+?^${}()|[\\]\\\\]/g,'\\\\$&')";
++    js += u".replace(/\\*/g,'.*').replace(/http\\*s/,'https?')+'$';";
++    js += u"if(new RegExp(r,'i').test(_u)){_ok=true;break;}}";
++    js += u"if(!_ok)return;\n";
++    return js;
++}
++
++static const char GM_POLYFILL[] = R"JS(
++var GM_addStyle=function(c){var s=document.createElement('style');
++s.setAttribute('data-gm','1');(document.head||document.documentElement).appendChild(s);
++s.textContent=c;};
++var GM_setValue=function(k,v){try{localStorage.setItem('gm_'+k,JSON.stringify(v));}catch(e){}};
++var GM_getValue=function(k,d){try{var v=localStorage.getItem('gm_'+k);return v!==null?JSON.parse(v):d;}catch(e){return d;}};
++)JS";
++
+ AngelfishWebProfile::AngelfishWebProfile(QObject *parent)
+     : QQuickWebEngineProfile(QString(), parent)
+     , m_urlInterceptor(nullptr)
+ {
+     connect(this, &QQuickWebEngineProfile::downloadRequested, this, &AngelfishWebProfile::handleDownload);
+     connect(this, &QQuickWebEngineProfile::presentNotification, this, &AngelfishWebProfile::showNotification);
++
++    loadUserScripts();
+ }
+ 
+ void AngelfishWebProfile::handleDownload(QQuickWebEngineDownloadRequest *downloadItem)
+@@ -50,6 +115,54 @@ void AngelfishWebProfile::showNotification(QWebEngineNotification *webNotificati
+     notification->sendEvent();
+ }
+ 
++void AngelfishWebProfile::loadUserScripts()
++{
++    const QString scriptsDir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
++                               + QStringLiteral("/userscripts");
++
++    qDebug() << "Angelfish: looking for userscripts in" << scriptsDir;
++
++    QDir dir(scriptsDir);
++    if (!dir.exists()) {
++        qDebug() << "Angelfish: create" << scriptsDir << "and add .js userscripts there";
++        return;
++    }
++
++    const QFileInfoList files = dir.entryInfoList({QStringLiteral("*.js")},
++                                                   QDir::Files | QDir::Readable);
++    int loaded = 0;
++
++    for (const QFileInfo &fi : files) {
++        QString source = readFileContents(fi.absoluteFilePath());
++        if (source.trimmed().isEmpty()) {
++            qWarning() << "Angelfish: empty script" << fi.fileName();
++            continue;
++        }
++
++        QStringList matches = parseMatches(source);
++
++        // Build wrapped script: guard + polyfills + body
++        QString wrapped;
++        wrapped += guardJs(matches);
++        wrapped += QString::fromUtf8(GM_POLYFILL);
++        wrapped += source;
++        wrapped += u"\n}());";  // close URL guard IIFE
++
++        QWebEngineScript script;
++        script.setName(fi.baseName());
++        script.setSourceCode(wrapped);
++        script.setInjectionPoint(QWebEngineScript::DocumentReady);
++        script.setRunsOnSubFrames(true);
++        script.setWorldId(QWebEngineScript::MainWorld);
++        scripts()->insert(script);
++
++        qDebug() << "Angelfish: loaded" << fi.fileName() << "for" << matches;
++        loaded++;
++    }
++
++    qDebug() << "Angelfish: loaded" << loaded << "userscript(s)";
++}
++
+ QWebEngineUrlRequestInterceptor *AngelfishWebProfile::urlInterceptor() const
+ {
+     return m_urlInterceptor;
+diff --git a/lib/angelfishwebprofile.h b/lib/angelfishwebprofile.h
+index 17306bb..f995d3a 100644
+--- a/lib/angelfishwebprofile.h
++++ b/lib/angelfishwebprofile.h
+@@ -28,6 +28,8 @@ class AngelfishWebProfile : public QQuickWebEngineProfile
+ public:
+     explicit AngelfishWebProfile(QObject *parent = nullptr);
+ 
++    Q_INVOKABLE void loadUserScripts();
++
+     Q_SIGNAL void urlInterceptorChanged();
+ 
+     QWebEngineUrlRequestInterceptor *urlInterceptor() const;
